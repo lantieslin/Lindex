@@ -12,9 +12,12 @@
 """
 from __future__ import annotations
 
+import ctypes
 import os
+import queue
 import re
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -82,20 +85,102 @@ def _get_s2t():
     return _S2T or None
 
 
-def _get_rec_engine():
-    """Cached PP-OCRv5 rec-only engine (~16MB, CPU)."""
-    global _REC_ENGINE
-    if _REC_ENGINE is None:
-        from rapidocr import EngineType, LangRec, ModelType, OCRVersion, RapidOCR
-        _REC_ENGINE = RapidOCR(params={
-            "Global.use_det": False,
-            "Global.use_cls": False,
+def _avail_ram_gb() -> float | None:
+    """Return available physical RAM in GB on Windows (<1ms), or None if unavailable."""
+    if os.name != "nt":
+        return None
+    try:
+        class _MEMSTAT(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        st = _MEMSTAT()
+        st.dwLength = ctypes.sizeof(_MEMSTAT)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return st.ullAvailPhys / (1024 ** 3)
+    except Exception:
+        pass
+    return None
+
+
+def choose_ocr_workers(
+    n_pages: int,
+    cpu_count: int | None = None,
+    avail_ram_gb: float | None = None,
+) -> tuple[int, int]:
+    """Auto-decide (workers, onnx_intra_threads) for multi-page OCR.
+
+    Returns (1, 0) for single-page jobs or low-spec machines (0 = ONNX default).
+    Leaves CPU/RAM headroom so the desktop stays responsive.
+    """
+    cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 1)
+    if n_pages <= 1 or cpus < 4:
+        return (1, 0)
+    cpu_cap = 2 if cpus <= 4 else min(4, max(1, (cpus - 1) // 2))
+    ram = _avail_ram_gb() if avail_ram_gb is None else avail_ram_gb
+    ram_cap = max(1, int((ram - 1.0) // 0.8)) if ram is not None else cpu_cap
+    workers = min(n_pages, cpu_cap, ram_cap)
+    if workers <= 1:
+        return (1, 0)
+    intra = max(1, max(cpus - 2, workers) // workers)
+    return (workers, intra)
+
+
+def _create_rec_engine(intra_threads: int = 0):
+    from rapidocr import EngineType, LangRec, ModelType, OCRVersion, RapidOCR
+    params = {
+        "Global.use_det": False,
+        "Global.use_cls": False,
+        "Global.use_rec": True,
+        "Rec.engine_type": EngineType.ONNXRUNTIME,
+        "Rec.lang_type": LangRec.CH,
+        "Rec.model_type": ModelType.MOBILE,
+        "Rec.ocr_version": OCRVersion.PPOCRV5,
+    }
+    if intra_threads > 0:
+        params["EngineConfig.onnxruntime.intra_op_num_threads"] = intra_threads
+        params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+    return RapidOCR(params=params)
+
+
+def _create_full_engine(intra_threads: int = 0):
+    try:
+        from rapidocr import EngineType, LangDet, LangRec, ModelType, OCRVersion, RapidOCR
+        params = {
+            "Global.use_det": True,
+            "Global.use_cls": False,  # v2 cls falsely flips ~20% of horizontal Traditional Chinese lines 180 deg
             "Global.use_rec": True,
+            "Det.engine_type": EngineType.ONNXRUNTIME,
+            "Det.lang_type": LangDet.CH,
+            "Det.model_type": ModelType.MOBILE,
+            "Det.ocr_version": OCRVersion.PPOCRV5,
             "Rec.engine_type": EngineType.ONNXRUNTIME,
             "Rec.lang_type": LangRec.CH,
             "Rec.model_type": ModelType.MOBILE,
             "Rec.ocr_version": OCRVersion.PPOCRV5,
-        })
+        }
+        if intra_threads > 0:
+            params["EngineConfig.onnxruntime.intra_op_num_threads"] = intra_threads
+            params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
+        return ("rapidocr", RapidOCR(params=params))
+    except Exception:
+        from rapidocr_onnxruntime import RapidOCR
+        return ("legacy", RapidOCR())
+
+
+def _get_rec_engine():
+    """Cached PP-OCRv5 rec-only engine (~16MB, CPU)."""
+    global _REC_ENGINE
+    if _REC_ENGINE is None:
+        _REC_ENGINE = _create_rec_engine(0)
     return _REC_ENGINE
 
 
@@ -103,24 +188,7 @@ def _get_full_engine():
     """Cached PP-OCRv5 det+rec engine for horizontal scanned pages."""
     global _FULL_ENGINE
     if _FULL_ENGINE is None:
-        try:
-            from rapidocr import EngineType, LangDet, LangRec, ModelType, OCRVersion, RapidOCR
-            _FULL_ENGINE = ("rapidocr", RapidOCR(params={
-                "Global.use_det": True,
-                "Global.use_cls": False,  # v2 cls falsely flips ~20% of horizontal Traditional Chinese lines 180 deg
-                "Global.use_rec": True,
-                "Det.engine_type": EngineType.ONNXRUNTIME,
-                "Det.lang_type": LangDet.CH,
-                "Det.model_type": ModelType.MOBILE,
-                "Det.ocr_version": OCRVersion.PPOCRV5,
-                "Rec.engine_type": EngineType.ONNXRUNTIME,
-                "Rec.lang_type": LangRec.CH,
-                "Rec.model_type": ModelType.MOBILE,
-                "Rec.ocr_version": OCRVersion.PPOCRV5,
-            }))
-        except Exception:
-            from rapidocr_onnxruntime import RapidOCR
-            _FULL_ENGINE = ("legacy", RapidOCR())
+        _FULL_ENGINE = _create_full_engine(0)
     return _FULL_ENGINE
 
 
@@ -730,8 +798,8 @@ def group_horizontal_ocr_paragraphs(
     return [p for p in paras if p.strip()]
 
 
-def _run_full_ocr(rgb_clean: np.ndarray) -> list[tuple[list, str, float]]:
-    kind, engine = _get_full_engine()
+def _run_full_ocr(rgb_clean: np.ndarray, engine_pair=None) -> list[tuple[list, str, float]]:
+    kind, engine = engine_pair if engine_pair is not None else _get_full_engine()
     if kind == "rapidocr":
         res = engine(rgb_clean)
         boxes = getattr(res, "boxes", None)
@@ -745,6 +813,26 @@ def _run_full_ocr(rgb_clean: np.ndarray) -> list[tuple[list, str, float]]:
         ]
     res, _ = engine(rgb_clean)
     return list(res) if res else []
+
+
+def _run_pool(tasks: list, make_engine, worker_fn, workers: int, intra: int) -> dict:
+    """Run per-page OCR across a bounded ThreadPool, reusing one engine per worker."""
+    pool: queue.Queue = queue.Queue()
+    for _ in range(workers):
+        pool.put(make_engine(intra))
+
+    def _run_one(item):
+        eng = pool.get()
+        try:
+            return worker_fn(item, eng)
+        finally:
+            pool.put(eng)
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for pg, val in ex.map(_run_one, tasks):
+            results[pg] = val
+    return results
 
 
 def tesseract_vert(img: str) -> str:
@@ -763,6 +851,8 @@ def ocr_pdf_pages(
 ) -> list[tuple[int, list[str], str]]:
     """OCR selected 1-based scanned pages of a PDF.
 
+    Automatically enables multi-threaded OCR ('多工') when multiple pages need
+    OCR and the host has sufficient CPU/RAM, falling back to single-worker safely.
     Returns list of (page_no, paragraphs, engine_name).
     engine_name in {'ppocrv5_vert', 'ppocrv5_horiz', 'blank', 'tesseract_vert'}.
     """
@@ -772,64 +862,96 @@ def ocr_pdf_pages(
         return []
     doc = pymupdf.open(str(pdf_path))
     try:
-        # First pass: render, clean color ink, classify vertical vs horizontal
-        rendered: list[tuple[int, np.ndarray, bool]] = []
-        vert_segs_map: dict[int, tuple[int, int, list[ColSeg]]] = {}
-        rec = None
-
+        # Pass 1 (main thread): render, clean color ink, classify vertical vs horizontal
+        rendered: list[tuple[int, np.ndarray, bool, bool]] = []
+        vert_tasks: list[tuple[int, np.ndarray]] = []
         for pg in page_nos:
             rgb = clean_color_ink(_render_rgb(doc, pg, dpi=dpi))
-            if is_blank_page(rgb):
-                rendered.append((pg, rgb, False))
-                continue
-            is_vert = detect_vertical_by_projection(rgb)
-            rendered.append((pg, rgb, is_vert))
+            blank = is_blank_page(rgb)
+            is_vert = False if blank else detect_vertical_by_projection(rgb)
+            rendered.append((pg, rgb, blank, is_vert))
             if is_vert:
-                if rec is None:
-                    rec = _get_rec_engine()
-                segs = ocr_page_columns(rgb, rec)
-                vert_segs_map[pg] = (rgb.shape[1], rgb.shape[0], segs)
+                vert_tasks.append((pg, rgb))
+    finally:
+        doc.close()
 
-        has_big_h1 = any(
-            BIG_H1_RE.match(clean_ocr_text(s.text))
-            for _, _, segs in vert_segs_map.values()
-            for s in segs if not s.is_margin
-        )
-        seq_h1, seq_h2 = [0], [0]
-
-        out: list[tuple[int, list[str], str]] = []
-        for idx, (pg, rgb, is_vert) in enumerate(rendered):
-            if is_blank_page(rgb):
-                out.append((pg, [], "blank"))
-                continue
-            if is_vert and pg in vert_segs_map:
-                W, H, segs = vert_segs_map[pg]
-                paras = reconstruct_vertical_paragraphs(
-                    segs, W, H,
-                    is_first_page=(idx == 0 and pg == 1),
-                    has_big_h1=has_big_h1,
-                    seq_h1=seq_h1,
-                    seq_h2=seq_h2,
+    # Pass 2: vertical pages OCR (auto multi-worker when >=2 vertical pages)
+    vert_segs_map: dict[int, tuple[int, int, list[ColSeg]]] = {}
+    if vert_tasks:
+        vw, vintra = choose_ocr_workers(len(vert_tasks))
+        if vw > 1:
+            try:
+                vert_segs_map = _run_pool(
+                    vert_tasks,
+                    _create_rec_engine,
+                    lambda item, eng: (item[0], (item[1].shape[1], item[1].shape[0], ocr_page_columns(item[1], eng))),
+                    vw,
+                    vintra,
                 )
-                if paras:
-                    out.append((pg, paras, "ppocrv5_vert"))
-                    continue
-            # Horizontal path (or fallback if vertical found no columns)
-            items = _run_full_ocr(rgb)
+            except Exception:
+                vert_segs_map = {}
+        if not vert_segs_map:
+            rec = _get_rec_engine()
+            for pg, rgb in vert_tasks:
+                vert_segs_map[pg] = (rgb.shape[1], rgb.shape[0], ocr_page_columns(rgb, rec))
+
+    has_big_h1 = any(
+        BIG_H1_RE.match(clean_ocr_text(s.text))
+        for _, _, segs in vert_segs_map.values()
+        for s in segs if not s.is_margin
+    )
+    seq_h1, seq_h2 = [0], [0]
+
+    # Reconstruct vertical pages in order; collect pages needing horizontal OCR
+    resolved: dict[int, tuple[list[str], str]] = {}
+    horiz_tasks: list[tuple[int, np.ndarray]] = []
+    for idx, (pg, rgb, blank, is_vert) in enumerate(rendered):
+        if blank:
+            resolved[pg] = ([], "blank")
+            continue
+        if is_vert and pg in vert_segs_map:
+            W, H, segs = vert_segs_map[pg]
+            paras = reconstruct_vertical_paragraphs(
+                segs, W, H,
+                is_first_page=(idx == 0 and pg == 1),
+                has_big_h1=has_big_h1,
+                seq_h1=seq_h1,
+                seq_h2=seq_h2,
+            )
+            if paras:
+                resolved[pg] = (paras, "ppocrv5_vert")
+                continue
+        horiz_tasks.append((pg, rgb))
+
+    # Pass 3: horizontal pages OCR (auto multi-worker when >=2 horizontal pages)
+    if horiz_tasks:
+        hw, hintra = choose_ocr_workers(len(horiz_tasks))
+        horiz_items: dict[int, list[tuple[list, str, float]]] = {}
+        if hw > 1:
+            try:
+                horiz_items = _run_pool(
+                    horiz_tasks,
+                    _create_full_engine,
+                    lambda item, eng: (item[0], _run_full_ocr(item[1], eng)),
+                    hw,
+                    hintra,
+                )
+            except Exception:
+                horiz_items = {}
+        for pg, rgb in horiz_tasks:
+            items = horiz_items[pg] if pg in horiz_items else _run_full_ocr(rgb)
             if items:
                 paras = group_horizontal_ocr_paragraphs(items, rgb.shape[1], rgb.shape[0])
-                out.append((pg, paras, "ppocrv5_horiz"))
+                resolved[pg] = (paras, "ppocrv5_horiz")
                 continue
-            # Last resort: Tesseract vertical
             try:
                 img_path = render_page(pdf_path, pg, dpi=300)
                 t = tesseract_vert(img_path)
-                out.append((pg, [t] if t.strip() else [], "tesseract_vert"))
+                resolved[pg] = ([t] if t.strip() else [], "tesseract_vert")
             except Exception:
-                out.append((pg, [], "ppocrv5_horiz"))
-        return out
-    finally:
-        doc.close()
+                resolved[pg] = ([], "ppocrv5_horiz")
+
+    return [(pg, resolved[pg][0], resolved[pg][1]) for pg, _, _, _ in rendered]
 
 
 def ocr_page(pdf_path: str | Path, page_no: int, dpi: int = 200) -> tuple[str, str]:

@@ -92,3 +92,36 @@ def test_extract_pdf_textonly_logical_paragraphs(tmp_path):
     assert "First paragraph line one continues" in paras[1][0]
     assert "and finishes here." in paras[1][0]
     assert paras[2][0] == "Second paragraph after vertical gap."
+
+
+def test_choose_ocr_workers_auto_limits():
+    # Single page or low CPU -> single worker
+    assert ocr_router.choose_ocr_workers(1, cpu_count=8, avail_ram_gb=16.0) == (1, 0)
+    assert ocr_router.choose_ocr_workers(8, cpu_count=2, avail_ram_gb=16.0) == (1, 0)
+    # Tight RAM -> gracefully falls back to single worker
+    assert ocr_router.choose_ocr_workers(8, cpu_count=8, avail_ram_gb=1.5) == (1, 0)
+    # 8-core machine with 3.6 GB available RAM -> sweet spot (3 workers, 2 intra threads)
+    assert ocr_router.choose_ocr_workers(8, cpu_count=8, avail_ram_gb=3.6) == (3, 2)
+    # Capped by page count and max 4 workers
+    assert ocr_router.choose_ocr_workers(2, cpu_count=8, avail_ram_gb=16.0) == (2, 3)
+    assert ocr_router.choose_ocr_workers(20, cpu_count=16, avail_ram_gb=32.0) == (4, 3)
+
+
+def test_run_pool_preserves_pages_and_reuses_engines():
+    created = []
+
+    def make_eng(intra):
+        eng = {"id": len(created), "intra": intra}
+        created.append(eng)
+        return eng
+
+    tasks = [(pg, f"p{pg}") for pg in range(1, 7)]
+    res = ocr_router._run_pool(
+        tasks,
+        make_eng,
+        lambda item, eng: (item[0], f"{item[1]}:{eng['intra']}"),
+        workers=3,
+        intra=2,
+    )
+    assert len(created) == 3
+    assert res == {pg: f"p{pg}:2" for pg in range(1, 7)}
