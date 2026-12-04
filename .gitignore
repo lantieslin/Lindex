@@ -1,0 +1,27 @@
+# Build & packaging artifacts
+build/
+dist/
+*.zip
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local runtime data & temporary screenshots
+*.db
+*.log
+螢幕擷取畫面 *.png
+
+# Agent handoff, internal dev notes, design mockups & local test documents
+.agent/
+DEV.md
+plan.md
+當前進度.md
+安裝說明.md
+mockups*.html
+assets/tessdata/
+*.pdf
+*.txt
+!requirements.txt
+!domain_dict.txt
